@@ -94,16 +94,25 @@ def docker_binary() -> str:
 
 
 def daemon_available(docker: str) -> bool:
-    """Distinguish a stalled/offline engine from a slow candidate build."""
-    try:
-        result = subprocess.run(
-            [docker, "info", "--format", "{{.ServerVersion}}"],
-            capture_output=True, text=True, errors="replace", timeout=10,
-            **no_window_kwargs(),
-        )
-        return result.returncode == 0 and bool(result.stdout.strip())
-    except (OSError, subprocess.SubprocessError):
-        return False
+    """Distinguish a stalled/offline engine from a slow candidate build.
+
+    A loaded CI runner can make the first ``docker info`` exceed a short
+    timeout while the daemon is healthy. Retry once with a longer timeout
+    before declaring the engine unavailable.
+    """
+    for timeout in (10, 30):
+        try:
+            result = subprocess.run(
+                [docker, "info", "--format", "{{.ServerVersion}}"],
+                capture_output=True, text=True, errors="replace", timeout=timeout,
+                **no_window_kwargs(),
+            )
+            if result.returncode == 0 and bool(result.stdout.strip()):
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+        time.sleep(1)
+    return False
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:

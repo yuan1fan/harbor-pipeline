@@ -25,6 +25,24 @@ def no_host_resource_queue():
     resources._POLICY.reset(token)
 
 
+def test_daemon_probe_retries_a_slow_info(monkeypatch):
+    calls = []
+
+    class Result:
+        returncode = 0
+        stdout = "27.0\n"
+
+    def fake_run(command, **kwargs):
+        calls.append(kwargs.get("timeout"))
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(command, kwargs.get("timeout"))
+        return Result()
+
+    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    assert backend.daemon_available("docker") is True
+    assert calls == [10, 30]
+
+
 @pytest.mark.parametrize("output", [
     # CVE-2026-119705, CVE-2026-19040 and CVE-2026-2207.
     'ERROR: error during connect: Head "http://dockerDesktopLinuxEngine/_ping": '
