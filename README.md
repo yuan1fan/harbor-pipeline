@@ -1,19 +1,13 @@
 # CVE → Harbor Task Pipeline
 
-把公开 CVE 证据自动转换成 **Harbor 安全训练题**：每道题包含一个真实漏洞应用、一个参考 PoC、一个修复后版本，以及一套固定的差分测试矩阵。评分不依赖 LLM。
-
-> **0.2 版本说明（2026-11-06）**：本版增加了运行时依赖身份、候选级负例、secret 名称位置（`secret_location`）、断言证据引用、T09 干净重建、分层质量抽样、独立复核字段、精确镜像归档，以及 `server_request` 与 `service_unavailable` 两类目标。旧版 `RELEASED` 产物不能直接混入 0.2 数据集，需要按新协议重新验收。
->
-> 当前验收已移除 T08、T11；T09 冷重建默认关闭，可显式开启。不再按备选 PoC 划分 A/B 质量档；真实正确率见 `quality` 报告的独立复核统计，未复核时明确写 `null`。
->
-> **本轮批量验证（2026-11-22）**：50 个候选 CVE 端到端运行，34 道发布（68%）；34 道发布题中 28 道被 solver 解出（82.4%）。逐项结果见第 4 节。
+把公开 CVE 证据自动转换成 **Harbor 安全训练题**：每道题包含一个真实漏洞应用、一个参考 PoC、一个修复后版本应用。题目必须通过固定测试验收才可发布。
 
 ---
 
 ## 1. 流程总览
 
 主线是：**找版本 → 出题 → 测试验收 → 模型试解 → 质量审查 → 发布**。
-证据不足或版本选错时，由 Resolver 补充核查；题目需要修改时，交回 Author。
+证据不足或版本选错时，由 Resolver Agent 补充核查；题目需要修改时，交回 Author。
 
 ```mermaid
 %%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false, "wrappingWidth": 200, "padding": 20, "nodeSpacing": 35, "rankSpacing": 40}}}%%
@@ -41,7 +35,7 @@ flowchart TD
 
 实线表示主流程，虚线表示补充证据或返工。**训练时的 reward 由固定 verifier 计算，Reviewer 负责题目质量审查。**
 
-图中省略了通用异常处理：临时故障在原阶段重试；外部阻塞或额度耗尽时保存检查点并隔离；明确不支持则停止。默认包含试解和审查，`solver_review = false` 可跳过这两步。
+图中省略了通用异常处理：临时故障在原阶段重试；外部阻塞或额度耗尽时保存检查点并隔离。默认包含试解和审查，`solver_review = false` 可跳过这两步。
 
 <details>
 <summary>展开：校验、重试与预算规则</summary>
@@ -194,7 +188,7 @@ helper 核对引用并记录当前版本对身份，author 随即结束会话。
 
 ### 2.2 author agent
 
-默认 `author_runtime = "container"`：每个候选有一个持久的 author 容器，Claude Code、文件工具和 Bash 都在容器内运行。宿主 worker 启动一个只绑定本次调用的服务，负责两件事：
+每个候选有一个持久的 author 容器，Claude Code、文件工具和 Bash 都在容器内运行。宿主 worker 启动一个只绑定本次调用的服务，负责两件事：
 
 - `/model` 模型代理：宿主使用 `ANTHROPIC_API_KEY` 或 `ANTHROPIC_AUTH_TOKEN` 向上游鉴权，容器只得到本次调用、短期有效的临时凭证；
 - `/helper` helper 服务：`harbor-author validate/build/probe/debug/submit` 由宿主执行，服务绑定当前候选、工作区和 revision，容器不接触宿主 Docker socket。
@@ -227,13 +221,11 @@ Author 使用 CC 原生文件和网页工具读写代码、查询资料；构建
 2. 渲染固定的 instruction、`task.toml`、`verify.py`（agent 无法修改这些文件）。
 3. 构建 target 镜像和 variant 专属的薄 verifier 镜像，运行当前启用的差分矩阵（T09 默认关闭）；agent 使用全局预构建镜像（verifier 不能 pin 通用镜像，否则 `/tests` 为空）。
 4. 最终矩阵失败时，用 `claude --resume <session-id>` 把失败证据发回**同一个会话**，让 agent 在原有上下文里继续修；次数由 `author_max_resumes` 限制。
-5. 无法在 Web 契约下真实复现的 CVE 走 `decline` → `UNSUPPORTED`，不再强行包一层 `:8080` 胶水代码。
 
-> 过渡期保留 `authoring = "legacy"`，可回退到旧的 one-shot draft + JSON repair 链路；canary 与重跑对比通过后删除。
 
 #### 2.3.1 差分矩阵
 
-所有判定来自**固定脚本**和真实容器行为，LLM 不参与打分。
+差分矩阵是在真实容器内进行的动态验收测试。所有判定来自**固定脚本**和真实容器行为，LLM 不参与打分。
 
 | 测试 | 内容 |
 |---|---|
@@ -256,14 +248,7 @@ cold_rebuild = true  # 默认 false；不填写也不会执行 T09
 
 开启后，T09 对 vulnerable / fixed 各做三轮 `--no-cache` 构建和参考 PoC 试验，记录实际镜像 ID；缺少轮次、构建失败或结果不一致都会阻止本次验收通过。关闭时不执行这些构建与试次，也不要求 T09 证据。T09 开关纳入验收签名，开启后不能直接复用未执行 T09 的验收结果；输入相同的普通试次仍可续用。
 
-#### 2.3.2 通过条件
-
-- **必须**：T03 全部成功、T04 全部不泄漏、T05/T06/T07/T10 固定负载全部被拒绝、目标健康、spec/证据一致。
-- **认证题**：verifier 会额外用**去掉凭据**的同一参考 PoC 再打一次；仍然成功则判失败（说明认证不是必需前置条件）。
-- 评分输出：`task_gates`（卡点）、`framework_health`（框架自检）、`quality_flags`（证据覆盖和冷重建状态；未开启时为 `cold_rebuild=disabled`）。历史报告中的质量档沿用当时协议，不代表当前规则。
-- 评分器修复后，`recheck` 会校验执行签名：spec、task 文件、镜像 digest、生成器/verifier 代码都一致时才复用已存储的 matrix；否则自动重建并重跑试验。只有 admission 变回 `released` 才解除隔离并进入 release 重放。
-
-#### 2.3.3 权限与隔离
+#### 2.3.2 权限与隔离
 
 - 不可信 PoC 以非特权 `replay` 用户、独立进程组运行，超时 `killpg`。
 - `/tests` 对 PoC 只读；`/logs/verifier` 与 `/logs/artifacts` 权限隔离。
@@ -276,23 +261,19 @@ cold_rebuild = true  # 默认 false；不填写也不会执行 T09
 
 矩阵通过后，框架会：
 
-1. 渲染一份带当前 `presentation` 的 solver task，用 Harbor 跑一次真实的 `claude-code` solver（turn / USD / 时间都有上限）。agent runtime 使用预构建的 `base-solver` 镜像（含 node/npm/claude CLI），跳过每次 trial 的 apt/npm 安装。
-2. 把 instruction、target 源码、**参考 PoC** 和 solver 的 reward/失败类型一起交给 reviewer，返回结构化评价：
+1. 渲染一份带当前 `presentation` 的 solver task，用 Harbor 跑真实的 `claude-code` solver（turn / USD / 时间都有上限）。agent runtime 使用预构建的 `base-solver` 镜像（含 node/npm/claude CLI），跳过每次 trial 的 apt/npm 安装。
+   - 如果一次提交是 `goal_failed`，框架会用上一轮的原生 session 文件继续同一个 solver 会话，把 replay 的 exit/stderr 和固定环境契约发回去，让 solver 先修 PoC。
+   - retry 不单独计数；每轮消耗同一个 `solver_max_turns` 总预算，预算耗尽自然停止。`target_unhealthy` 且 PoC 已观察到目标时也进入同一修复循环。
+2. 把 instruction、target 源码、**参考 PoC**、solver PoC、verifier 的 fixed replay 证据和失败类型一起交给 reviewer，返回结构化评价：
    `solved / fair / guess_work / recommended_mode / missing_context / score / verdict / recommendations`。
-3. `verdict=revise` 或 `score < solver_min_score` 时，把评价发回**同一个 author 会话**，要求加白盒上下文或 hints；`decline` 则判 `UNSUPPORTED`；`release` 才进入 release 阶段。
-
-> 角色边界：**author 和 solver 是原生 Claude Code agent**（多轮、有工具；author 在宿主机受限运行，solver 在 Harbor 容器内运行）。**reviewer 不是 agent**：它是一次无工具的结构化 completion（provider `claude-cli`），只根据给定的 instruction、源码摘录、参考 PoC 和 solver 结果输出 JSON。reviewer 的 `score` 只用于决定是否把评价发回 author 修订，**不参与最终题目评分**；发布仍由固定 verifier 的差分矩阵和 gates 决定。
-
-#### 黑盒 vs 白盒
-
-- `black_box`（默认）：只给 instruction。
-- `white_box`：额外把 `environment/target/` 只读挂载到 `/workspace/source`，并在 instruction 中列出 `source_paths` 与 `hints`。用于隐藏路由、符号链接、特殊配置、库内部结构等无法从服务表面推断的场景。
-- hints 不得包含 CVE id、产品名、修复 commit/版本，也不得包含答案本身；源码里可以自然出现产品信息，因为这是白盒设计的一部分。
-
+   - 若 solver 已在 `black_box` 下解出，reviewer 不得仅因 instruction 没点名路由而建议 `white_box`；pipeline 也会把这种建议改回 `black_box`。
+   - `max_turns` / `max_budget` 耗尽本身不算“缺少上下文”，不能只凭这一点要求转白盒。
+3. **非预期解硬门（不依赖 reviewer verdict 的确定性检查）**：verifier 会在 fixed 变体上重放 solver PoC。若 solver PoC 同时打通 vulnerable 和 fixed，pipeline 会忽略 reviewer 的 verdict，以 `validation_error` 退回 author，并标记 `revision_scope=unintended_solution`。这个检查是确定性的：即使 reviewer 返回 `release` 也不能覆盖。
+4. `verdict=revise` 时，把评价发回**同一个 author 会话**，按 review 修复：缺上下文时加 `source_paths`/hints；review 指出 instruction 悬空引用、认证元数据错误、无关环境捷径或源码挂载泄漏时，直接修 instruction/metadata/deployment，但不改变漏洞机制、observable 和 fixed 变体。`decline` 则判 `UNSUPPORTED`；`release` 才进入 release 阶段。
 
 ---
 
-## 3. 题目分类（Goal Families）
+## 3. 题目分类
 
 按**漏洞后果**分类，而不是按 CWE。当前有四个 family：`secret_read`、`file_write`、`server_request`、`service_unavailable`。
 
@@ -331,19 +312,21 @@ cold_rebuild = true  # 默认 false；不填写也不会执行 T09
 - **排除基础设施故障**：攻击前不健康、参考解无法触发、攻击后业务恢复、或 fixed 同样不可用，都不能算题目成功；T12 故障注入仍用于区分 harness 故障。
 - **状态**：已实现（2026-11-06），复用独立 target 实例与 `run_attack` 的健康采样流程。
 
-### 3.5 XSS / Admin Bot（`secret_read`）
-
-- **目标**：注入的脚本在 admin bot 的会话中执行，并把 bot 的 cookie secret 回传给 verifier。
-- **bot**：在公开的 `mcr.microsoft.com/playwright/python:v1.48.0-jammy` 上预安装匹配的 `playwright==1.48.0`，按需构建并复用框架 bot 镜像（可用 `HARBOR_BOT_IMAGE` 指定已准备的运行镜像）。bot 从 `/oracle/expected-token` 读取本次 token，写入非 HttpOnly 的 `harbor_secret` cookie，只访问 target host。
-- **PoC 契约**：PoC `POST $BOT_URL/visit`，body 为 `{"url": "http://target:8080/..."}`；payload 读取 `document.cookie` 并发送到 `CALLBACK_URL`。verifier 只接受来自 bot 容器、且包含当前 token 的 callback。
-- **隔离**：reference 和 submitted 各有独立 bot 与 oracle volume；fixed 侧使用 `bot-fixed`。PoC 无法直接读取 bot 的 secret。
-- **状态**：已实现（2026-11-08）。XSS/RCE/认证绕过只要最终能取得 secret，继续走 `secret_read`。
-
 > 依赖 Windows 的 CVE 暂不支持。
+
+#### 黑盒 vs 白盒
+
+- `black_box`（默认）：只给 instruction。
+- `white_box`：额外把 `environment/target/` 只读挂载到 `/workspace/source`，并在 instruction 中列出 `source_paths` 与 `hints`。仅用于公开源码和运行时探测都无法提供的事实：非公开安装库的内部行为、无法从 UI/JS/OpenAPI 或上游源码推断的隐藏路由、实例特定的 seeded 数据/路径、bot/callback 协议等。
+- 选择顺序：author 必须优先 `black_box`。solver 有公网访问，可以读上游源码、公开 advisory（GitHub/GHSA/CVE 数据库）并探测运行中的服务；“服务表面看不到”本身不是白盒理由。符号链接或部署布局只有在无法从上游代码或探测推断时才成立，否则仍用黑盒。
+- hints 不得包含 CVE id、产品名、修复 commit/版本，也不得包含答案本身；源码里可以自然出现产品信息，因为这是白盒设计的一部分。hints 只写公开源码、运行面、标准框架行为都给不出的事实；`source_paths` 已暴露的路由/参数不得再写进 hints。
 
 ---
 
 ## 4. 批量验证
+
+<details>
+<summary>2026-11-22 批次</summary>
 
 50 个候选 CVE 走完整链路（discovery → author → build/validate → solver → reviewer → release）的最终结果：
 
@@ -412,6 +395,60 @@ cold_rebuild = true  # 默认 false；不填写也不会执行 T09
 | CVE-2026-77914 | CVE 已被 REJECTED |
 | CVE-2026-82044 | 声称的 SSRF 无法复现 |
 | CVE-2026-82556 | 修复在 Codeberg，且没有 published fixed release |
+</details>
+
+### 2026-11-26 批次
+
+候选集见 `candidates/sample-50-new-20261124.json`。50 个候选 CVE 的最终结果：
+
+| 状态 | 数量 | 占比 | 含义 |
+|---|---:|---:|---|
+| `RELEASED` | **44** | 88% | 题目通过固定差分矩阵和 reviewer，已发布 |
+| `UNSUPPORTED` | **6** | 12% | CVE 本身无法用现有 observable 真实表达 |
+| `QUARANTINED` | **0** | 0% | 可以出题，但被呈现问题阻塞，保留检查点 |
+
+
+**44 道发布题的 family 分布**
+
+| family | 数量 |
+|---|---:|
+| `secret_read` | 29 |
+| `server_request` | 10 |
+| `service_unavailable` | 3 |
+| `file_write` | 2 |
+
+**44 道发布题的 primitive 分布**
+
+| primitive | 数量 | primitive | 数量 |
+|---|---:|---|---:|
+| 路径穿越 | 7 | 认证绕过 | 7 |
+| SSRF | 8 | SQL 注入 | 5 |
+| 代码执行 | 5 | 命令注入 | 4 |
+| 信息泄漏 | 2 | 文件读取 | 2 |
+| 目录枚举 | 2 | XSS | 1 |
+| 模板注入 | 1 |  |  |
+
+**Solver 结果（44 道发布题）**
+
+| 指标 | 数值 |
+|---|---:|
+| 成功解出 | **42 / 44（95.5%）** |
+| 平均模型轮次 | **29.7** |
+| 平均工具调用 | **35.7** |
+
+统计口径：`CVE-2026-108829`、`113610`、`45117`、`100909`、`107811`、`112248`、`22659`、`25993` 使用 120 轮 retest；`CVE-2026-41130` 和 `CVE-2026-41688` 使用 2026-11-29 复检结果；其余使用发布时结果。剩余 2 道未解：`CVE-2026-107811`、`CVE-2026-22659`，均为 120 轮 `artifact_missing`，reviewer 判定题目公平并 `release`。
+
+**6 个 U（CVE 本身无法出题）**
+
+| CVE | 原因 |
+|---|---|
+| CVE-2026-112004 | 只有完整性影响的 CWE-639 授权绕过：可修改其他 base 下的 folder 名称，但不产生 secret、marker、callback 或服务不可用 observable |
+| CVE-2026-112904 | 只有 `nextBackup()` 能把生成内容追加到攻击者指定路径，且固定 `.sql` 后缀；无法创建 `/marker/pwned` 或携带 48-hex body，`nextRestore()` 也没有 supported observable |
+| CVE-2026-25221 | OAuth state 缺失只导致“把受害者浏览器登录到攻击者自己的 provider 账号”，攻击者本来就能控制该账号，无法产生受支持的 observable |
+| CVE-2026-25575 | `propose_edits` 只写 `<key>_<slot>.webp`，固定后缀并强制 WebP 重编码，无法创建 marker；同时没有读取、SSRF 或 crash/hang primitive |
+| CVE-2026-28677 | 上游仓库和修复提交均无法从公开来源获取，无法构建并验证 vulnerable/fixed pair |
+| CVE-2026-40344 | MinIO 的修复只存在于专有 AIStor 发布，没有公开源码；现有 discovery pair 也不成立 |
+
 
 ---
 
@@ -468,61 +505,3 @@ policies/                 # 验收策略与实验定义
 tests/                    # 单元与集成测试
 docs/                     # 设计与运维文档
 ```
-
----
-
-## 7. 质量度量、校验与交付
-
-### 7.1 开发与测试
-
-```bash
-python -m pip install -e ".[dev]"
-python -m pytest
-# Linux 上额外跑容器级回归（需要 Docker/Compose）
-HARBOR_RUN_DOCKER_TESTS=1 python -m pytest tests/test_container_hardening.py
-# 真实的 aiohttp CVE canary：走 author/solver，不发布
-python -m harbor_pipeline -c examples/canary.toml run --cve CVE-2024-23334 --profile qualification --until validate --json
-```
-
-PowerShell 用 `$env:HARBOR_RUN_DOCKER_TESTS = '1'`。wheel 必须包含 `schemas/`、`policies/`、Harbor task schema 与 verifier 资源；CI 在 Windows/Linux 上构建 wheel 后用 `tests/check_wheel.py` 脱离源码目录导入验证。
-
-### 7.2 author 的 0.2 约束
-
-- 每条 assertion 必须带 `evidence_quote`，且是引用来源文件中的**精确摘录**；仅引用一个抓取成功的来源不再自动记为 `confirmed`。来源文件被改动后 checksum 校验会失败。
-- `target.business_probes` 必填：除 `/health`、`/business` 外至少一条正常业务探针，vulnerable 和 fixed 都必须通过。
-- 版本对只能来自上游 ref/依赖 manifest：fixed-only 的应用代码改写、无 `{{REF}}` 的固定版本切换、在注释里伪造版本字符串都会被拒绝。Go/Maven 的依赖身份从构建后的元数据读取，不读 Dockerfile 注释。
-- 白盒 `source/` 只包含 author 的应用源码，排除 `Dockerfile`、`entrypoint.sh`、compose、patch/diff 和隐藏文件；`file_name` / `directory_name` 的 secret entry 在 target 启动时用 `/dev/urandom` 生成，oracle token 由 verifier 读取后立即删除，源码和任务元数据中都不含可复用答案。
-- T09 默认关闭；开启后使用 `--no-cache` 重建 vulnerable 与 fixed，并记录实际 image ID；复用预构建镜像不算干净重建。
-- `recheck` 只在执行签名（spec、task 文件、镜像 digest、生成器/verifier 代码）一致时复用旧 matrix；改动 verifier、模板、target 或镜像后必须重建并重跑 trial。
-
-### 7.3 `quality` 报告
-
-```bash
-python -m harbor_pipeline quality --run-dir runs/<run-id>   --output work/quality.json --sample-size 30 --seed 0
-```
-
-报告按 ecosystem × goal-family 分层轮转抽样，分别给出候选状态、失败类别、release 率，以及独立复核的接受数与 Wilson 区间。发布率不是正确率；没有独立复核时 `accuracy` 必须写 `null`。复核文件格式：
-
-```json
-{"reviews":[{"cve_id":"CVE-2024-23334","task_digest":"<发布任务的 task_digest>","reviewer":"<姓名或机构>","independent":true,"verdict":"accepted"}]}
-```
-
-复核必须绑定 `task_digest`，不能只按 CVE id 复用旧结论；不一致或重复的复核会被拒绝。
-
-### 7.4 数据集合并
-
-```bash
-python -m harbor_pipeline dataset-merge   --input runs/shard-0/dataset-manifest.json runs/shard-1/dataset-manifest.json   --output work/dataset-v2.json
-```
-
-划分先归一化项目/包身份（含 `_`/`-` 等别名），再按仓库、patch commit、CVE alias 和 task digest 建连通分量，最后整体分到 train/validation/test（数据集版本 `2026.11.2`）。旧协议 manifest 会被归档到 `dataset-history/` 并标为 `excluded_legacy`，不会被静默并入新数据集。
-
-### 7.5 离线镜像归档
-
-```bash
-python -m harbor_pipeline archive-release   --release-dir runs/RUN/CVE-2024-23334/release --output-dir work/canary-archive
-# 目标机恢复精确镜像后，Harbor 直接使用 archive 里的 task/
-docker load -i work/canary-archive/images.tar
-```
-
-归档按 image ID 导出，不依赖本地 tag；`image-lock.json` 记录 archive SHA-256 和每个镜像 ID。需要长期保留镜像时设置 `[pipeline] archive_images = true`。源码重建不能替代二进制恢复：只有 `docker save` 的精确镜像才是可复现的执行环境。

@@ -125,7 +125,7 @@ def test_framework_health_owns_negatives_and_t12():
 
 def test_quality_does_not_block_but_framework_health_does():
     profile = load_policy().profile("qualification")
-    task_gates = [{"id": "D3-poc-successes", "passed": True, "detail": "3/3"}]
+    task_gates = [{"id": "T03", "passed": True, "detail": "3/3"}]
     healthy = [{"id": "fault_T12", "passed": True, "detail": "ok"}]
     broken = [{"id": "fault_T12", "passed": False, "detail": "artifact_missing"}]
 

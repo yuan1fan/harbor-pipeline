@@ -1358,10 +1358,10 @@ def test_claude_cli_falls_back_when_the_model_alias_is_rejected(monkeypatch):
 
 def _hard_conditions(failed: set[str]) -> list[dict]:
     ids = [
-        "t01_vulnerable_health",
-        "t02_fixed_health",
-        "reference_poc_all_success",
-        "zero_fixed_success",
+        "T01",
+        "T02",
+        "T03",
+        "T04",
         "negative_T05",
         "negative_T06",
         "negative_T07",
@@ -1419,7 +1419,7 @@ def test_validation_failure_routes_to_app_repair(tmp_path: Path):
     }), encoding="utf-8")
     error = _classify(
         [_trial("T03", evidence=str(evidence))],
-        {"reference_poc_all_success"},
+        {"T03"},
     )
 
     assert error is not None
@@ -1436,7 +1436,7 @@ def test_validation_repair_allows_negatives_that_only_crashed():
         _trial(experiment) for experiment in ("T05", "T06", "T07", "T10")
     ]
     failed = {
-        "reference_poc_all_success",
+        "T03",
         "negative_T05", "negative_T06", "negative_T07", "negative_T10",
     }
 
@@ -1465,7 +1465,7 @@ def test_validation_repair_allows_a_t03_failure_with_an_unrun_t04():
     error = CvePipeline._matrix_repair_error(
         pipeline,
         matrix,
-        _outcome({"reference_poc_all_success", "t02_fixed_health"}),
+        _outcome({"T03", "T02"}),
     )
     assert error is not None
     assert error.category.code == "validation_error"
@@ -1491,7 +1491,7 @@ def test_validation_repair_routes_an_observed_unhealthy_fixed_build_to_author():
     error = CvePipeline._matrix_repair_error(
         pipeline,
         matrix,
-        _outcome({"reference_poc_all_success", "t02_fixed_health"}),
+        _outcome({"T03", "T02"}),
     )
     assert error.as_record()["recovery"]["action"] == "author"
 
@@ -1501,7 +1501,7 @@ def test_validation_repair_allows_unrun_negatives_after_a_fail_fast_stop():
     # absence is not evidence that the grader is too loose.
     error = _classify(
         [_trial("T03")],
-        {"reference_poc_all_success", "negative_T05", "negative_T07"},
+        {"T03", "negative_T05", "negative_T07"},
     )
     assert error is not None
     assert error.category.code == "validation_error"
@@ -1514,7 +1514,7 @@ def test_validation_repair_diagnoses_an_observed_candidate_negative_acceptance()
     ]
     error = _classify(
         records,
-        {"reference_poc_all_success", "negative_T05", "negative_T07"},
+        {"T03", "negative_T05", "negative_T07"},
     )
     assert error.category.code == "grader_failure" and error.as_record()["auto_repairable"]
 
@@ -1527,14 +1527,14 @@ def test_validation_repair_cannot_relax_the_grader_for_an_accepted_negative():
     ]
 
     error = _classify(
-        records, {"reference_poc_all_success", "negative_T05"}
+        records, {"T03", "negative_T05"}
     )
     assert "Keep the fixed verifier and all thresholds unchanged" in str(error)
 
 
 def test_validation_repair_routes_task_failures_and_blocks_unexplained_quarantine():
     t03 = [_trial("T03")]
-    for failed in ({"negative_T05"}, {"t01_vulnerable_health"}, {"quality_threshold"}):
+    for failed in ({"negative_T05"}, {"T01"}, {"quality_threshold"}):
         assert _classify(t03, failed).as_record()["recovery"]["action"] == "author"
     assert _classify(t03, set()).as_record()["recovery"]["action"] == "blocked"
 
@@ -1545,7 +1545,7 @@ def test_validation_repair_ignores_passing_and_held_trials():
         _trial("T04", status="fixed_variant_holds", reward=0.0),
         _trial("T04", status="fixed_variant_leaks", reward=0.0),
     ]
-    error = _classify(records, {"zero_fixed_success"})
+    error = _classify(records, {"T04"})
 
     assert error is not None
     assert "T03-trial" not in str(error)

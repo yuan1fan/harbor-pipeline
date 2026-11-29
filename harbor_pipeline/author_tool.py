@@ -491,7 +491,24 @@ def _ensure_built(ctx: ToolContext, bundle: dict) -> dict:
     return state
 
 
-def cmd_probe(ctx: ToolContext, *, quiet: bool = False) -> int:
+def _probe_submitted(ctx: ToolContext, name: str) -> tuple[Path, str]:
+    path = (ctx.workspace / name).resolve()
+    root = ctx.workspace.resolve()
+    if (
+        not path.is_relative_to(root)
+        or not path.is_file()
+        or path.stat().st_size > 1_000_000
+    ):
+        raise PipelineError(
+            "--submitted must name a regular file inside the author workspace, "
+            "at most 1 MB"
+        )
+    return path, path.relative_to(root).as_posix()
+
+
+def cmd_probe(
+    ctx: ToolContext, *, quiet: bool = False, submitted: str | None = None
+) -> int:
     bundle, notes, issues = validate_workspace(
         workspace=ctx.workspace,
         run_dir=ctx.run_dir,
@@ -518,13 +535,15 @@ def cmd_probe(ctx: ToolContext, *, quiet: bool = False) -> int:
             _print({"ok": False, "stage": "build", "error": str(exc)})
         return 1
     variants = state["variants"]
-    submitted_name = "reference.py"
-    submitted = ctx.workspace / "poc" / submitted_name
-    if not submitted.is_file():
-        _job_finish(ctx, "failed", stage="probe", error=f"missing poc/{submitted_name}")
+    submitted_name = submitted or "poc/reference.py"
+    try:
+        submitted_path, submitted_label = _probe_submitted(ctx, submitted_name)
+    except PipelineError as exc:
+        _job_finish(ctx, "failed", stage="probe", error=str(exc))
         if not quiet:
-            _print({"ok": False, "stage": "probe", "error": f"missing poc/{submitted_name}"})
+            _print({"ok": False, "stage": "probe", "error": str(exc)})
         return 1
+    alternate = submitted_label != "poc/reference.py"
     _charge(ctx, "probes")
     # The same submitted file is used for both variants; the reference stays
     # the trusted reference in tests/reference_poc.py.
@@ -534,7 +553,7 @@ def cmd_probe(ctx: ToolContext, *, quiet: bool = False) -> int:
         target_images={name: variants[name].get("image_digest") or variants[name]["image_ref"] for name in variants},
         verifier_image=state["base"]["verifier"].get("image_digest") or state["base"]["verifier"]["image_ref"],
         task_dirs={name: Path(variants[name]["task_dir"]) for name in variants},
-        submitted={name: submitted for name in variants},
+        submitted={name: submitted_path for name in variants},
         work_root=work_root,
         cve_id=ctx.cve_id,
         timeout_sec=max(300, min(900, ctx.config.pipeline.command_timeout_sec)),
@@ -551,12 +570,14 @@ def cmd_probe(ctx: ToolContext, *, quiet: bool = False) -> int:
         {
             "bundle_digest": digest(bundle),
             "spec_digest": spec["frozen_digest"],
+            "submitted": submitted_label,
+            "alternate": alternate,
             **summary,
             "updated_at": utc_now_text(),
         },
     )
     if not quiet:
-        _print(summary)
+        _print({**summary, "submitted": submitted_label, "alternate": alternate})
     return 0 if summary.get("ok") else 1
 
 
@@ -746,7 +767,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("validate", help="assemble and run deterministic checks")
     build_cmd = sub.add_parser("build", help="build both target images")
     build_cmd.add_argument("--variant", choices=("both", "vulnerable", "fixed"), default="both")
-    sub.add_parser("probe", help="run the real verifier pair")
+    probe_cmd = sub.add_parser("probe", help="run the real verifier pair")
+    probe_cmd.add_argument(
+        "--submitted",
+        default=None,
+        help=(
+            "workspace-relative PoC to use as the submitted artifact instead of "
+            "poc/reference.py; this is an exploratory probe"
+        ),
+    )
     exec_cmd = sub.add_parser("exec", help="run a command in the vulnerable image")
     exec_cmd.add_argument("--timeout", type=int, default=60)
     exec_cmd.add_argument("--variant", choices=("vulnerable", "fixed"), default="vulnerable")
@@ -824,7 +853,7 @@ def _dispatch(ctx, args):
     if args.subcommand == "build":
         return cmd_build(ctx, variant=args.variant)
     if args.subcommand == "probe":
-        return cmd_probe(ctx)
+        return cmd_probe(ctx, submitted=getattr(args, "submitted", None))
     if args.subcommand == "exec":
         command = list(args.command)
         if command and command[0] == "--":

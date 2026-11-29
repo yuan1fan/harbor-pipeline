@@ -48,13 +48,35 @@ def test_complete_execution_evidence_is_admitted():
     assert result.admitted, result.evaluation["failure_reasons"]
 
 
+def test_admission_uses_the_minimal_t_gate_set():
+    result = evaluate(**candidate())
+    ids = {gate["id"] for gate in result.hard_conditions}
+    assert {"T01", "T03", "T13-build-identity", "T20-sampling"} <= ids
+    # The old V/P/M/D aliases remain diagnostic items in `dimensions`, but
+    # they must not be separate admission gates.
+    legacy = {
+        "T01-vulnerable-health", "T02-fixed-health", "T03-vulnerable-poc",
+        "T04-fixed-holds", "V1-artifact-identity", "V2-version-pair",
+        "V3-sources-local", "V4-build-lock", "P1-preconditions",
+        "P2-auth-precondition", "P3-target-reachable", "M1-fix-source",
+        "M2-root-cause-cited", "M3-trigger-observed", "D1-vulnerable-health",
+        "D2-fixed-health", "D3-poc-successes", "D4-fixed-holds",
+        "I1-goal-impact", "I2-policy-clean", "I5-network-policy",
+        "t01_vulnerable_health", "t02_fixed_health",
+        "reference_poc_all_success", "zero_fixed_success",
+        "runtime_identity_vulnerable", "runtime_identity_fixed",
+        "artifact_digest", "paired_samples", "min_valid_trials",
+    }
+    assert not legacy & ids
+
+
 def test_partial_pair_matrix_is_rejected():
     kwargs = candidate()
     records = kwargs["matrix"].records
     records.remove(next(record for record in records if record["experiment_id"] == "T04"))
     result = evaluate(**kwargs)
     assert not result.admitted
-    assert any("paired_samples" in reason for reason in result.evaluation["failure_reasons"])
+    assert any("T20-sampling" in reason for reason in result.evaluation["failure_reasons"])
 
 
 def test_reusing_prebuilt_images_does_not_count_as_clean_rebuilds():

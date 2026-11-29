@@ -23,8 +23,10 @@ author_probe_runs = 30
 author_exec_runs = 30
 solver_review = true
 solver_attempts = 1
-solver_max_turns = 40
-solver_max_budget_usd = 3.0
+# Total model-turn budget per candidate, including replay-feedback resumes.
+solver_max_turns = 120
+# Safety cap per attempt; the turn budget above is the primary limit.
+solver_max_budget_usd = 20.0
 solver_agent_timeout_sec = 1800
 solver_timeout_sec = 2700
 solver_min_score = 3
@@ -74,7 +76,7 @@ max_budget_usd = 2.0
 [models.solver]
 provider = "claude-code"
 model = "deepseek-flash[1m]"
-max_turns = 40
+max_turns = 120
 max_budget_usd = 3.0
 timeout_sec = 1800
 

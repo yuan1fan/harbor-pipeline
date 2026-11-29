@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from harbor_pipeline import authoring, solver_review
 from harbor_pipeline.config import Config, ModelSettings
+from harbor_pipeline.errors import TaskError
 from harbor_pipeline.generator import render_task
 from harbor_pipeline.pipeline import CvePipeline
 from harbor_pipeline.providers.base import ModelResponse
 from harbor_pipeline.synthesis import Synthesis
-from harbor_pipeline.util import digest
+from harbor_pipeline.util import digest, write_json
 
 from test_auto_synthesis import CVE, _bundle
 from test_authoring import _spec
 from test_goal_families import _synthesis as simple_synthesis
+from test_pipeline_authoring import _pipeline
 
 
 def _config() -> Config:
@@ -147,6 +151,7 @@ def test_review_prompt_includes_solution_and_solver_result(monkeypatch):
     assert "Reference exploit" in prompt
     assert "did NOT see" in prompt
     assert "The static root is configured in app.py." in prompt
+    assert "Solver PoC" in prompt
     assert "goal_failed" in prompt
 
 
@@ -156,6 +161,13 @@ def test_solver_review_prompt_is_presentation_only():
     assert "bundle.json.presentation" in prompt
     assert "target/reference/" in prompt
     assert "harbor-author submit" in prompt
+
+
+def test_solver_review_prompt_allows_review_named_defects():
+    prompt = authoring.solver_review_prompt("REPORT")
+    assert "instruction, metadata or deployment defect" in prompt
+    assert "Do not add an intended route" in prompt
+    assert "do not weaken the vulnerable path" in prompt
 
 
 def test_solver_review_reuses_a_matching_instruction(tmp_path, monkeypatch):
@@ -254,3 +266,189 @@ def test_native_reviewer_reported_usd_is_charged_to_batch_ledger(tmp_path, monke
     assert used["usd"] == usage["usd"]
     assert used["tokens"] == 74369
     assert used["calls"] == 1
+
+
+def test_fixed_submission_failure_blocks_release(tmp_path):
+    pipeline = _pipeline(tmp_path)
+    review = {
+        "review": {
+            "verdict": "release",
+            "score": 5,
+            "fidelity": "supported",
+            "reason": "looks fair",
+        },
+        "solver": {
+            "trials": [{"evidence_status": "fixed_submission_failed"}],
+        },
+    }
+
+    with pytest.raises(TaskError) as caught:
+        pipeline._require_review_verdict(review)
+
+    assert caught.value.category.code == "validation_error"
+    assert caught.value.detail["revision_scope"] == "unintended_solution"
+
+
+def test_goal_failure_is_not_an_unintended_solution(tmp_path):
+    pipeline = _pipeline(tmp_path)
+    review = {
+        "review": {
+            "verdict": "release",
+            "score": 5,
+            "fidelity": "supported",
+            "reason": "hard but fair",
+        },
+        "solver": {"trials": [{"evidence_status": "goal_failed"}]},
+    }
+
+    pipeline._require_review_verdict(review)
+
+
+def test_solver_summary_carries_fixed_replay_and_poc(tmp_path):
+    trial_dir = tmp_path / "trial"
+    poc = trial_dir / "artifacts" / "logs" / "artifacts" / "poc"
+    poc.parent.mkdir(parents=True)
+    poc.write_text("#!/usr/bin/env python3\nprint('solver path')\n", encoding="utf-8")
+    write_json(
+        trial_dir / "verifier" / "evidence.json",
+        {
+            "status": "fixed_submission_failed",
+            "submitted_observed": True,
+            "fixed_replay": {"status": "fixed_variant_leaks"},
+        },
+    )
+    trial = {
+        "success": False,
+        "failure_type": "goal_failed",
+        "evidence_status": "fixed_submission_failed",
+        "reward": 0.0,
+        "trial_dir": str(trial_dir),
+    }
+
+    summary = solver_review._solver_summary({"trials": [trial]})
+    assert "fixed_submission_failed" in summary
+    assert "fixed_variant_leaks" in summary
+    assert "solver path" in solver_review._solver_poc_excerpt(trial)
+
+
+def test_unintended_solution_prompt_allows_target_changes():
+    prompt = authoring.unintended_solution_prompt("REPORT")
+    assert "inputs/solver-poc.py" in prompt
+    assert "harbor-author probe --submitted" in prompt
+    assert "BOTH vulnerable and fixed" in prompt
+    assert "target-fixed/" in prompt
+    assert "Do not blacklist" in prompt
+
+
+def test_replay_retry_needed_is_limited_to_solver_side_failures(tmp_path):
+    assert solver_review.replay_retry_needed({"evidence_status": "goal_failed"})
+    assert not solver_review.replay_retry_needed({"evidence_status": "artifact_missing"})
+    assert not solver_review.replay_retry_needed(
+        {"evidence_status": "fixed_submission_failed"}
+    )
+
+    trial_dir = tmp_path / "trial"
+    write_json(
+        trial_dir / "verifier" / "evidence.json",
+        {"status": "target_unhealthy", "submitted_observed": True},
+    )
+    assert solver_review.replay_retry_needed(
+        {"evidence_status": "target_unhealthy", "trial_dir": str(trial_dir)}
+    )
+
+
+def test_combine_solver_results_keeps_all_replay_attempts():
+    combined = solver_review.combine_solver_results([
+        {
+            "trials": [{"success": False, "failure_type": "goal_failed"}],
+            "usage": {"cost_usd": 1.0},
+            "job_name": "first",
+        },
+        {
+            "trials": [{"success": True, "failure_type": None}],
+            "usage": {"cost_usd": 2.0},
+            "job_name": "second",
+        },
+    ])
+    assert combined["job_name"] == "second"
+    assert combined["attempts"] == 2
+    assert combined["successes"] == 1
+    assert combined["replay_feedback_attempts"] == 1
+    assert combined["usage"]["cost_usd"] == 3.0
+
+
+def test_replay_feedback_carries_replay_contract_and_stderr(tmp_path):
+    trial_dir = tmp_path / "trial"
+    write_json(
+        trial_dir / "verifier" / "evidence.json",
+        {
+            "status": "goal_failed",
+            "submitted_exit": 1,
+            "submitted_observed": False,
+            "reference_observed": True,
+            "submitted_stderr": "connection refused: target:80",
+        },
+    )
+    feedback = solver_review.replay_feedback(
+        {"evidence_status": "goal_failed", "trial_dir": str(trial_dir)}, 42
+    )
+    assert "connection refused: target:80" in feedback
+    assert "TARGET_HOST and TARGET_PORT" in feedback
+    assert "42 model turns" in feedback
+
+
+def test_trial_session_file_prefers_native_jsonl(tmp_path):
+    import uuid
+
+    session = tmp_path / "trial" / "agent" / "sessions" / "projects" / "-workspace"
+    session.mkdir(parents=True)
+    path = session / f"{uuid.uuid4()}.jsonl"
+    path.write_text("{}\n", encoding="utf-8")
+    assert solver_review.trial_session_file(
+        {"trial_dir": str(tmp_path / "trial")}
+    ) == path
+
+
+def test_valid_reward_is_not_discarded_by_post_verifier_exception():
+    solver_review.require_valid_solver({
+        "trials": [{
+            "reward": 1.0,
+            "evidence_status": "goal_passed",
+            "exception": {"exception_type": "ApiRateLimitError"},
+        }]
+    })
+
+
+def test_black_box_success_cannot_be_recommended_as_white_box(monkeypatch):
+    review = {
+        "solved": True,
+        "fair": False,
+        "guess_work": 2,
+        "recommended_mode": "white_box",
+        "missing_context": ["the route is not named"],
+        "score": 3,
+        "verdict": "revise",
+        "recommendations": ["switch to white_box"],
+        "reason": "The route is hidden even though the solver found it.",
+        "fidelity": "supported",
+        "fidelity_reason": "The patch and source support the intended mechanism.",
+    }
+    provider = _FakeProvider(review)
+    monkeypatch.setattr(solver_review, "build_provider", lambda config, role: provider)
+    task = render_task(
+        _spec(),
+        scenario_name="synthesized",
+        variant="vulnerable",
+        synthesis=simple_synthesis("secret_read"),
+    )
+    solver = {
+        "successes": 1,
+        "trials": [{"success": True, "evidence_status": "goal_passed"}],
+    }
+
+    result = solver_review.review_task(
+        task, solver, _config(), presentation={"mode": "black_box"}
+    )
+
+    assert result["recommended_mode"] == "black_box"
+    assert "solved this task under black_box" in result["recommendations"][0]

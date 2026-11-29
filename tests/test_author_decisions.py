@@ -7,7 +7,7 @@ import pytest
 
 from harbor_pipeline import authoring, author_tool
 from harbor_pipeline.agent import AgentOutcome
-from harbor_pipeline.errors import TaskError
+from harbor_pipeline.errors import PipelineError, TaskError
 from harbor_pipeline.util import digest, read_json, write_json
 
 from test_auto_synthesis import CVE, _discovery
@@ -132,3 +132,73 @@ def test_failed_submission_preserves_the_decline(tmp_path, monkeypatch):
     assert author_tool.cmd_submit(ctx) == 1
     assert read_json(ctx.workspace / authoring.DECLINED_FILE)["reason"] == "not validated yet"
     assert not (ctx.workspace / authoring.SUBMISSION_FILE).exists()
+
+
+def test_probe_parser_supports_exploratory_submitted():
+    parser = author_tool.build_parser()
+    assert parser.parse_args(["probe"]).submitted is None
+    assert (
+        parser.parse_args(["probe", "--submitted", "inputs/solver-poc.py"]).submitted
+        == "inputs/solver-poc.py"
+    )
+
+
+def test_probe_submitted_stays_inside_workspace(tmp_path):
+    poc = tmp_path / "inputs" / "solver-poc.py"
+    poc.parent.mkdir()
+    poc.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    ctx = SimpleNamespace(workspace=tmp_path)
+
+    path, label = author_tool._probe_submitted(ctx, "inputs/solver-poc.py")
+    assert path == poc
+    assert label == "inputs/solver-poc.py"
+
+    with pytest.raises(PipelineError, match="inside the author workspace"):
+        author_tool._probe_submitted(ctx, "../outside.py")
+
+
+def test_unintended_solution_resume_copies_solver_poc(prepared, tmp_path, monkeypatch):
+    pipeline, workspace = prepared
+    trial_dir = tmp_path / "solver-trial"
+    poc = trial_dir / "artifacts" / "logs" / "artifacts" / "poc"
+    poc.parent.mkdir(parents=True)
+    poc.write_text("#!/usr/bin/env python3\nprint('solver path')\n", encoding="utf-8")
+    write_json(
+        trial_dir / "verifier" / "evidence.json",
+        {"status": "fixed_submission_failed", "fixed_replay": {"status": "fixed_variant_leaks"}},
+    )
+    review = {
+        "review": {
+            "verdict": "release",
+            "score": 5,
+            "fidelity": "supported",
+            "reason": "reviewer missed the fixed leak",
+        },
+        "solver": {
+            "trials": [
+                {
+                    "evidence_status": "fixed_submission_failed",
+                    "trial_dir": str(trial_dir),
+                }
+            ]
+        },
+    }
+    captured = {}
+
+    def stop(_workspace, prompt, resume=None):
+        captured["prompt"] = prompt
+        raise RuntimeError("stop after prompt")
+
+    monkeypatch.setattr(pipeline, "_run_author_session", stop)
+    error = TaskError(
+        "validation_error",
+        "unintended solution",
+        detail={"solver_review": review, "revision_scope": "unintended_solution"},
+    )
+
+    with pytest.raises(RuntimeError, match="stop after prompt"):
+        pipeline._resume_author(error)
+
+    assert "harbor-author probe --submitted inputs/solver-poc.py" in captured["prompt"]
+    assert (workspace.root / "inputs" / "solver-poc.py").is_file()
+    assert (workspace.root / "inputs" / "solver-evidence.json").is_file()

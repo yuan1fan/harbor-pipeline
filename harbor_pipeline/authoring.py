@@ -554,6 +554,9 @@ Call the helper through Bash for framework operations:
 - `harbor-author probe`: start a fresh target plus the real verifier and run
   the reference exploit against both variants. Success means the vulnerable
   build reaches the observable and the fixed build does not.
+- `harbor-author probe --submitted <workspace file>`: run the same pair with
+  an exploratory PoC as the submitted artifact. This does not authorize
+  `submit`; run the default probe again before submitting.
 - `harbor-author exec -- <command>`: run a bounded command inside the last
   built vulnerable target image (no network). Use it to list a package's real
   exports, read its installed source, or reproduce an import error.
@@ -678,27 +681,55 @@ and helper connection tokens are temporary capabilities for this session.
 
 `bundle.json.presentation` tells the framework how much the solver sees.
 
-- `black_box` (default): only the instruction. Use it when the service's route
-  surface and the vulnerable behaviour are discoverable from the running
-  service.
+- `black_box` (default): only the instruction. This is the required default.
+  Before choosing white_box, inspect the running service's UI, JavaScript,
+  OpenAPI/Swagger and enumerable routes. If the vulnerable route or feature is
+  discoverable from those surfaces, use black_box even when reading source
+  would explain the exploit faster.
 - `white_box`: the target source is additionally mounted read-only at
   `/workspace/source`, and your `hints` / `source_paths` are shown in the
-  instruction. Use it when the deployment has internal context that a solver
-  could not reasonably guess: a hidden route, a symlink, a special config file,
-  library internals, or a non-obvious file layout.
+  instruction. The solver may read the product's public upstream source and
+  public advisories (GitHub/GHSA/CVE databases), use web search, and probe the
+  running service. Use it only for a fact that neither public source nor the
+  running surface supplies: the crux is inside an installed library whose
+  source is not obtainable publicly, the route is genuinely unlinked and absent
+  from UI/JS/OpenAPI and the product's public source, or the task needs
+  instance-specific seeded data, a bot/callback protocol, or another
+  non-observable internal fact. A symlink or non-obvious deployment layout is
+  not enough by itself: if upstream code or probing can reveal the layout,
+  choose black_box. “The solver may not know the product” is not sufficient.
 
-Fill `mode`, `reason`, optional `hints` (max 8) and `source_paths` (target
-files only). Hints must not contain the CVE id, the product name, the fix
-commit or fixed version, or the answer itself (token, marker content, or the
-generated secret entry name). For a white-box task whose crux is inside an installed library, copy the
-relevant library source into `target/reference/` (read it with `exec`; it is
-inert because the app uses the installed package), list it in `source_paths`,
-and say what it shows. Do not copy the reference PoC or the answer.
+Fill `mode`, a concrete `reason`, optional `hints` (max 8, but prefer zero;
+for white_box prefer zero and never more than two distinct non-derivable
+facts) and `source_paths` (target files only). The `reason` must name the
+specific fact that is not visible from the running surface and is not in the
+product's public source; a generic claim that context is helpful is not
+acceptable.
+
+Hints are for facts the solver cannot derive, not a walkthrough. Before adding
+a hint, check whether the same fact is already readable in a file listed in
+`source_paths`, observable from the running service, stated in the product's
+public source or advisory, or standard language/framework behavior. If it is,
+do not restate it in a hint; list the source file instead. Keep the hint set as small as possible: one hint per
+genuinely non-derivable deployment or runtime fact, and no step-by-step route,
+parameter, request-body, or exploit sequence that the mounted source already
+shows. Reducing search space is acceptable; turning the task into a checklist
+is not. If source_paths already exposes the route or handler, do not repeat
+that route or handler in hints.
+
+Hints must not contain the CVE id, the product name, the fix commit or fixed
+version, or the answer itself (token, marker content, or the generated secret
+entry name). For a white-box task whose crux is inside an installed library,
+copy the relevant library source into `target/reference/` (read it with
+`exec`; it is inert because the app uses the installed package), list it in
+`source_paths`, and say what it shows. Do not copy the reference PoC or the
+answer.
 
 Before submitting, read the files named in `source_paths` and check every hint
 that claims a value is recorded there. If a necessary route suffix comes from
-an installed dependency rather than the shown files, give that routing context
-in a hint or expose the corresponding read-only source excerpt.
+an installed dependency rather than the shown files, expose the corresponding
+read-only source excerpt in `source_paths` first; add a hint only when the
+dependency source cannot be mounted.
 
 After the matrix passes, a real solver agent attempts the task and a reviewer
 sees the intended solution. If that review asks for white-box or more context,
@@ -830,21 +861,81 @@ def solver_review_prompt(report: str) -> str:
     installed library, adds a read-only excerpt under target/reference/.
     """
     return (
-        "The solver review below asked for a presentation change. The "
-        "differential matrix already passed, so do not rewrite the target "
-        "application or the reference exploit. Make the smallest "
-        "change that addresses the review:\n"
-        "- set `bundle.json.presentation.mode` to the recommended mode "
-        "(usually `white_box`);\n"
-        "- add concrete `hints` for the missing context: the route, request "
-        "body, reverse-connection/callback capability, config, or layout;\n"
-        "- list existing target files in `source_paths`; if the crux is in an "
-        "installed library, copy a read-only excerpt into `target/reference/` "
-        "and list it (the app still uses the installed package);\n"
-        "- keep the vulnerability, observable, authentication and fixed "
-        "variant unchanged; do not reveal the token/marker/secret entry answer.\n"
-        "Then run `harbor-author validate` and `harbor-author submit`. Do not "
-        "run the solver yourself; the pipeline re-runs it.\n\n"
+        "The solver review below asked for a revision. The differential matrix "
+        "already passed, so keep the vulnerable mechanism, the observable and "
+        "the fixed variant valid; do not rewrite application logic and do not "
+        "change the reference exploit. Make the smallest change that addresses "
+        "the review:\n"
+        "- if the review asks for more context, set "
+        "`bundle.json.presentation.mode` to the recommended mode (usually "
+        "`white_box`) and list the existing target files that contain the "
+        "missing context in `source_paths`; if the crux is in an installed "
+        "library, copy a read-only excerpt into `target/reference/` and list "
+        "it (the app still uses the installed package);\n"
+        "- if the review names an instruction, metadata or deployment defect "
+        "(a dangling reference, wrong authentication metadata, an unrelated "
+        "environment shortcut, or harness-owned context the instruction "
+        "should state), fix that defect directly in the instruction text, "
+        "`bundle.json` metadata or the minimal deployment files. Do not add an "
+        "intended route for the observable, do not weaken the vulnerable path, "
+        "and do not alter how the fixed variant is fixed;\n"
+        "- add a hint only for a fact that is absent from the mounted source, "
+        "cannot be observed from the service, is not in the product's public "
+        "source or advisory, and is not standard language/framework behavior "
+        "(for example an instance-specific seeded path, an external "
+        "bot/callback protocol, or an installed-library behavior whose source "
+        "is not public);\n"
+        "- keep hints minimal: do not restate routes, parameters, request "
+        "bodies, or code behavior that the mounted files already show. Zero "
+        "hints is correct when `source_paths` is sufficient; one or two "
+        "hints are usually enough;\n"
+        "- if the solver already solved the task under black_box, keep "
+        "black_box; do not add route/parameter hints or switch to white_box "
+        "just because the reviewer suggested broader presentation;\n"
+        "- keep the vulnerability, observable, authentication identity and "
+        "fixed variant unchanged; do not reveal the token/marker/secret entry "
+        "answer.\n"
+        "Then run `harbor-author validate`, `harbor-author probe`, and "
+        "`harbor-author submit`. Do not run the solver yourself; the pipeline "
+        "re-runs it.\n\n"
+        + report[:12000]
+    )
+
+
+def unintended_solution_prompt(report: str) -> str:
+    """Resume the author after a solver found a non-CVE path that fixed does not block."""
+    return (
+        "The solver produced a PoC that succeeds on the vulnerable build and "
+        "also on the fixed build. That is an unintended solution, not a "
+        "presentation problem. The reference PoC and its differential matrix "
+        "already passed; keep that behavior intact while removing the path the "
+        "solver found.\n\n"
+        "Read `inputs/solver-poc.py` and `inputs/solver-review.json`, then "
+        "reproduce the leak with:\n\n"
+        "    harbor-author probe --submitted inputs/solver-poc.py\n\n"
+        "This is an exploratory probe; it is not the final submission probe. "
+        "Read its `status` and `fixed_status`, not just `ok`: for an unrelated "
+        "path the command can exit non-zero before and after the fix. Do not "
+        "overwrite `poc/reference.py` with the solver PoC.\n\n"
+        "Classify the solver path before changing anything:\n"
+        "- If it is an unrelated vulnerability or a setup leak (default "
+        "credentials, a public seed, an exposed admin/setup route, an unrelated "
+        "library bug), remove or harden the general capability in `target/`, "
+        "which is shared by the vulnerable and fixed variants. After the fix "
+        "the solver PoC must fail on BOTH vulnerable and fixed. Never fix only "
+        "the fixed variant for an unrelated path: that would turn the task into "
+        "a verifier that rewards a non-CVE solution.\n"
+        "- If the solver PoC exercises the same CVE/root cause as the reference "
+        "but the fixed patch is incomplete, change only `target-fixed/`; after "
+        "the fix the solver PoC may still succeed on vulnerable but must fail "
+        "on fixed.\n"
+        "Do not blacklist the solver's exact payload. Remove the underlying "
+        "route, feature, credential or behavior. Keep the intended "
+        "vulnerability, reference exploit and observable intact.\n\n"
+        "After the change, run the default `harbor-author probe` to confirm the "
+        "reference PoC succeeds on vulnerable and fails on fixed, then submit. "
+        "The pipeline re-runs the solver. Do not change framework verification "
+        "rules; they are outside your workspace.\n\n"
         + report[:12000]
     )
 

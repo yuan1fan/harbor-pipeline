@@ -97,8 +97,8 @@ def test_real_candidate_negative_is_repaired_but_framework_negative_is_blocked()
 
 def test_measured_app_health_failure_is_not_confused_with_host_oom():
     record = {'experiment_id': 'T04', 'health': {'ok': False}, 'error_category': 'infra_error'}
-    assert recovery_decision(classify([record], task=['t02_fixed_health']))['action'] == 'author'
-    assert recovery_decision(classify([record], task=['t02_fixed_health'], abort='OOMKilled, exit code 137'))['action'] == 'retry'
+    assert recovery_decision(classify([record], task=['T02']))['action'] == 'author'
+    assert recovery_decision(classify([record], task=['T02'], abort='OOMKilled, exit code 137'))['action'] == 'retry'
 
 
 def test_observed_failed_fault_injection_requires_framework_fix():

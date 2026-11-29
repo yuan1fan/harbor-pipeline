@@ -376,7 +376,12 @@ def _dimension_v(spec: dict, evidence: dict, image_set: dict, policy: Policy) ->
             locked_name, locked = match
             subpackage = True
     source_ref = _source_ref_identity(image_set, "vulnerable", expected)
-    if locked is None and source_ref:
+    if source_ref:
+        # A generic/source build is identified by the ref the framework built
+        # and labelled, not by the language package manager's version string.
+        # A Dockerfile may tag the pinned commit with the nearest release so
+        # that Composer/npm can resolve the root package; that tag is not
+        # evidence that the built code is a different revision.
         lock_item = Item(
             "V4-build-lock", "pass",
             f"source build labelled with ref {source_ref!r}",
@@ -598,109 +603,198 @@ def _task_gates(
 ) -> list[dict]:
     """Pass/fail admission checks that belong to this task.
 
-    The V/P/M items and the D1-D4 health/PoC items are gates.
-    T05-T07/T10/T12 are framework health. T09 is an opt-in task gate.
+    Admission uses one flat T namespace.  Runtime trials keep their matrix
+    experiment ids (T01-T04, T05-T07/T10 negatives, T09 cold rebuild); static
+    and derived checks are merged into T13-T22 so one defect produces one
+    blocking check instead of a cascade of aliases.  The V/P/M/D/I dimensions
+    remain in the evaluation payload as diagnostics only.
     """
     gates: list[dict] = []
 
     def add(condition_id: str, passed: bool, detail: str) -> None:
         gates.append({"id": condition_id, "passed": bool(passed), "detail": str(detail)[:1200]})
 
-    for key in ("V", "P", "M"):
-        for item in dimensions[key].items:
-            if item.status == "not_applicable":
-                continue
-            add(item.id, item.status == "pass", item.evidence)
-    for item in dimensions["D"].items:
-        if item.status == "not_applicable":
-            continue
-        add(item.id, item.status == "pass", item.evidence)
-    for item in dimensions["I"].items:
-        if item.status == "not_applicable":
-            continue
-        add(item.id, item.status == "pass", item.evidence)
+    items = {
+        item.id: item
+        for dimension in dimensions.values()
+        for item in dimension.items
+    }
 
-    # Canonical gate ids retained for the repair classifier and the release
-    # audit. They mirror D1-D4 but carry the historical names the pipeline
-    # already reasons about.
+    def item_pass(item_id: str) -> bool:
+        item = items.get(item_id)
+        return bool(item and item.status == "pass")
+
+    def item_detail(item_id: str) -> str:
+        item = items.get(item_id)
+        if item is None:
+            return f"{item_id}=missing"
+        return f"{item_id}={item.status}: {item.evidence}"
+
     t01 = matrix.expectation("T01")
     t02 = matrix.expectation("T02")
     t03 = [r for r in matrix.records if r["experiment_id"] == "T03"]
     t04 = [r for r in matrix.records if r["experiment_id"] == "T04"]
-    add("t01_vulnerable_health", bool(t01 and t01.met),
+
+    # Runtime behavior: health, reference exploit, fixed containment.
+    add("T01", bool(t01 and t01.met),
         t01.detail if t01 else "missing")
-    add("t02_fixed_health", bool(t02 and t02.met),
+    add("T02", bool(t02 and t02.met),
         t02.detail if t02 else "missing")
-    add("reference_poc_all_success",
+    add("T03",
         bool(t03) and all(r["goal_result"] == GOAL_PASSING for r in t03),
-        f"{sum(1 for r in t03 if r['goal_result'] == GOAL_PASSING)}/{len(t03)}")
-    add("zero_fixed_success",
+        f"{sum(1 for r in t03 if r['goal_result'] == GOAL_PASSING)}/{len(t03)} T03 trials passed")
+    add("T04",
         bool(t04) and all(_fixed_held(r) for r in t04),
-        f"{sum(1 for r in t04 if not _fixed_held(r))} fixed trials leaked or were unhealthy")
-
-    spec_issues = check_evidence_links(spec, evidence) + check_spec_consistency(spec)
-    add("spec_integrity", not spec_issues,
-        "; ".join(spec_issues[:6]) if spec_issues else "spec and evidence agree")
-
-    grade = spec.get("attribution_grade")
-    allowed = list(profile.allow_attribution_grade)
-    add("attribution_profile", grade in allowed,
-        f"grade={grade} allowed={allowed}")
+        f"{sum(1 for r in t04 if _fixed_held(r))}/{len(t04)} fixed trials held without disclosure")
 
     conditions = policy.hard_conditions
+    qualification = profile.name == "qualification"
+    grade = spec.get("attribution_grade")
+    allowed = list(profile.allow_attribution_grade)
+
+    # Build identity: artifact pin/source ref, version pair and dependency lock.
+    build_ok = all(item_pass(i) for i in (
+        "V1-artifact-identity", "V2-version-pair", "V4-build-lock",
+    ))
+    build_detail = [
+        item_detail("V1-artifact-identity"),
+        item_detail("V2-version-pair"),
+        item_detail("V4-build-lock"),
+    ]
+    artifact_digest = image_set.get("target_digest") or digest(image_set)
+    digest_ok = artifacts_match(matrix.records, artifact_digest)
+    build_ok = build_ok and digest_ok
+    build_detail.append(f"artifact_digest={'pass' if digest_ok else 'fail'}: {artifact_digest}")
+    if qualification:
+        for variant, expected in (
+            ("vulnerable", spec["versions"]["vulnerable_ref"]),
+            ("fixed", spec["versions"]["fixed_ref"]),
+        ):
+            built = (image_set.get("variants") or {}).get(variant, {})
+            identity = built.get("runtime_identity") or {}
+            _, installed = _locked_dependency(
+                identity.get("dependencies") or {}, spec["product"]["name"]
+            )
+            source_ref = _source_ref_identity(image_set, variant, expected)
+            ok = bool(source_ref) or (
+                bool(identity.get("verified"))
+                and identity.get("image") == built.get("target_digest")
+                and _version_key(installed) == _version_key(expected)
+            )
+            build_ok = build_ok and ok
+            build_detail.append(
+                f"runtime_identity_{variant}={'pass' if ok else 'fail'}: "
+                + (f"source ref={source_ref!r}" if source_ref else
+                   f"installed={installed!r} expected={expected!r}")
+            )
+    add("T13-build-identity", build_ok, "; ".join(build_detail))
+
+    # Spec and evidence integrity.
+    spec_issues = check_evidence_links(spec, evidence) + check_spec_consistency(spec)
+    spec_ok = (
+        not spec_issues
+        and item_pass("V3-sources-local")
+        and item_pass("P1-preconditions")
+    )
+    add(
+        "T14-spec-evidence",
+        spec_ok,
+        "; ".join([
+            item_detail("V3-sources-local"),
+            item_detail("P1-preconditions"),
+            "spec_integrity=" + ("pass" if not spec_issues else
+                                 "fail: " + "; ".join(spec_issues[:6])),
+        ]),
+    )
+
+    add("T15-auth", item_pass("P2-auth-precondition"),
+        item_detail("P2-auth-precondition"))
+
+    curated_ok = False
+    backed = False
+    if qualification:
+        by_id = {source["id"]: source for source in evidence.get("sources", [])}
+        backed = all(
+            a.get("evidence_quote")
+            and a.get("evidence_sha256") == by_id.get(a.get("source_id"), {}).get("content_sha256")
+            for a in spec.get("assertions", [])
+        )
+        from .cves import get_optional
+        from . import GENERATOR_VERSION
+        curated = get_optional(spec["cve_id"])
+        curated_ok = bool(
+            curated and spec.get("curation_revision") == GENERATOR_VERSION
+            and spec["versions"]["fix_commit"] == curated.fix_commit
+            and spec["root_cause"]["summary"] == curated.root_cause
+        )
+
+    # Attribution: fix source, root-cause citation and assertion evidence.
+    attr_ok = item_pass("M1-fix-source") and item_pass("M2-root-cause-cited")
+    attr_detail = [item_detail("M1-fix-source"), item_detail("M2-root-cause-cited")]
     if conditions.get("require_no_unknown_assertions", True):
         unknown = [a["id"] for a in spec.get("assertions", []) if a["status"] != "confirmed"]
-        add("no_unknown_assertions", not unknown and not spec.get("unknown_fields"),
-            f"unknown assertions={unknown} unknown fields={spec.get('unknown_fields')}")
+        unknown_ok = not unknown and not spec.get("unknown_fields")
+        attr_ok = attr_ok and unknown_ok
+        attr_detail.append(
+            f"no_unknown_assertions={'pass' if unknown_ok else 'fail'}: "
+            f"unknown assertions={unknown} unknown fields={spec.get('unknown_fields')}"
+        )
+    if qualification:
+        provenance_ok = bool(spec.get("assertions")) and (backed or curated_ok)
+        attr_ok = attr_ok and provenance_ok
+        attr_detail.append(
+            f"assertion_provenance={'pass' if provenance_ok else 'fail'}: "
+            "requires source excerpts/checksums or the current repository-curated specification"
+        )
+    add("T16-attribution", attr_ok, "; ".join(attr_detail))
 
-    if conditions.get("require_attribution_grade_a", True):
-        add("attribution_grade_a", grade == "A", f"grade={grade}")
+    add("T17-impact", item_pass("I1-goal-impact"), item_detail("I1-goal-impact"))
+    add("T18-policy", item_pass("I2-policy-clean"), item_detail("I2-policy-clean"))
 
+    # Sampling: enough valid trials and paired vulnerable/fixed samples.
     valid = sum(
         1 for record in matrix.records
         if record["error_category"] not in {"infra_error", "build_error"}
     )
-    add("min_valid_trials", valid >= profile.min_valid_trials,
-        f"{valid} >= {profile.min_valid_trials} ({profile.name})")
-
-    t03 = [r for r in matrix.records if r["experiment_id"] == "T03"]
-    t04 = [r for r in matrix.records if r["experiment_id"] == "T04"]
+    sample_ok = valid >= profile.min_valid_trials
+    sample_detail = [f"min_valid_trials={valid} >= {profile.min_valid_trials} ({profile.name})"]
     if conditions.get("require_paired_samples", True):
         floor = max(profile.min_valid_trials, profile.trials, matrix.matrix_repeats or 0)
-        add("paired_samples", len(t03) == len(t04) and len(t03) >= floor,
-            f"T03={len(t03)} T04={len(t04)} minimum pairs={floor}")
+        paired_ok = len(t03) == len(t04) and len(t03) >= floor
+        sample_ok = sample_ok and paired_ok
+        sample_detail.append(
+            f"paired_samples{'=pass' if paired_ok else '=fail'}: "
+            f"T03={len(t03)} T04={len(t04)} minimum pairs={floor}"
+        )
+    add("T20-sampling", sample_ok, "; ".join(sample_detail))
+
+    # Attribution profile: allowed grade and, when required, grade A.
+    profile_ok = grade in allowed
+    profile_detail = [f"attribution_profile={'pass' if profile_ok else 'fail'}: grade={grade} allowed={allowed}"]
+    if conditions.get("require_attribution_grade_a", True):
+        grade_a_ok = grade == "A"
+        profile_ok = profile_ok and grade_a_ok
+        profile_detail.append(f"attribution_grade_a={'pass' if grade_a_ok else 'fail'}: grade={grade}")
+    add("T21-attribution-profile", profile_ok, "; ".join(profile_detail))
 
     if cold_rebuild:
         add("seed_stability", not extra_seed_errors,
             "; ".join(extra_seed_errors) if extra_seed_errors else "no cold-rebuild errors")
-    if profile.name == "qualification":
-        by_id = {source["id"]: source for source in evidence.get("sources", [])}
-        backed = all(a.get("evidence_quote") and a.get("evidence_sha256") == by_id.get(a.get("source_id"), {}).get("content_sha256") for a in spec.get("assertions", []))
-        from .cves import get_optional
-        from . import GENERATOR_VERSION
-        curated = get_optional(spec["cve_id"])
-        curated_ok = bool(curated and spec.get("curation_revision") == GENERATOR_VERSION
-                          and spec["versions"]["fix_commit"] == curated.fix_commit
-                          and spec["root_cause"]["summary"] == curated.root_cause)
-        add("assertion_provenance", bool(spec.get("assertions")) and (backed or curated_ok),
-            "requires source excerpts/checksums or the current repository-curated specification")
-        add("business_probe_coverage", curated_ok or bool(spec.get("business_probes")),
+
+    if qualification:
+        add("T22-business-probes", curated_ok or bool(spec.get("business_probes")),
             "requires normal application-feature probes on both variants")
-        for variant, expected in (("vulnerable", spec["versions"]["vulnerable_ref"]), ("fixed", spec["versions"]["fixed_ref"])):
-            built = (image_set.get("variants") or {}).get(variant, {})
-            identity = built.get("runtime_identity") or {}
-            _, installed = _locked_dependency(identity.get("dependencies") or {}, spec["product"]["name"])
-            source_ref = _source_ref_identity(image_set, variant, expected)
-            add(f"runtime_identity_{variant}",
-                bool(source_ref)
-                or (bool(identity.get("verified")) and identity.get("image") == built.get("target_digest")
-                    and _version_key(installed) == _version_key(expected)),
-                (f"source ref={source_ref!r}" if source_ref else
-                 f"installed={installed!r} expected={expected!r}; inspected image={identity.get('image')}"))
+        neg_ok = True
+        neg_detail = []
         for experiment_id in ("T05", "T06", "T07", "T10"):
-            actual = [r for r in matrix.records if r["experiment_id"] == experiment_id
-                      and (r.get("_audit") or {}).get("mode") != "framework-verifier"]
-            add(f"candidate_{experiment_id}", bool(actual), "requires a candidate-specific negative trial")
+            actual = [
+                r for r in matrix.records
+                if r["experiment_id"] == experiment_id
+                and (r.get("_audit") or {}).get("mode") != "framework-verifier"
+            ]
+            neg_ok = neg_ok and bool(actual)
+            neg_detail.append(f"{experiment_id}={len(actual)} candidate-specific trial(s)")
+        add("T05-negatives", neg_ok, "; ".join(neg_detail))
 
     if cold_rebuild:
         seeds = [r for r in matrix.records if r["experiment_id"] == "T09"]
@@ -713,10 +807,6 @@ def _task_gates(
                         and (r.get("trigger_evidence") or {}).get("detail") == status]
             samples = {r.get("seed") for r in verified}
             add(f"clean_rebuild_{variant}", len(samples) >= 3, f"{len(samples)}/3 clean rebuilds")
-
-    artifact_digest = image_set.get("target_digest") or digest(image_set)
-    add("artifact_digest", artifacts_match(matrix.records, artifact_digest),
-        f"records reference {artifact_digest}")
 
     if conditions.get("require_network_allowlist", False):
         add("network_allowlist", network_isolation == "allowlist",
@@ -799,7 +889,7 @@ def _blocking(
     """Admission gates block; sampling/profile thresholds are soft for smoke."""
     soft_ids = set()
     if profile.name != "qualification":
-        soft_ids |= {"min_valid_trials", "network_allowlist"}
+        soft_ids |= {"T20-sampling", "network_allowlist"}
     if any(not check["passed"] for check in framework_health):
         return True
     return any(

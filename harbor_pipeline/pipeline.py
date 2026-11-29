@@ -2242,6 +2242,7 @@ class CvePipeline:
             "solver": vars(self.config.model_for("solver")),
             "reviewer": vars(self.config.model_for("reviewer")),
             "limits": {key: value for key, value in vars(self.config.pipeline).items() if key.startswith("solver_")},
+            "solver_policy": "replay-feedback-v1",
             "review_code": digest(Path(solver_review_mod.__file__).read_bytes()),
         })
         # A release run follows a solver run on the same rendered instruction;
@@ -2257,6 +2258,13 @@ class CvePipeline:
             and existing.get("task_digest") == solver_task.task_digest
             and existing.get("instruction_sha256")
             == digest(solver_task.files.get("instruction.md", ""))
+            and (
+                not (existing.get("solver") or {}).get("trials")
+                or not solver_review_mod.replay_retry_needed(
+                    ((existing.get("solver") or {}).get("trials") or [])[-1]
+                )
+                or (existing.get("solver") or {}).get("replay_feedback_complete")
+            )
         ):
             solver_review_mod.require_valid_solver(existing.get("solver") or {})
             self._require_review_verdict(existing)
@@ -2266,11 +2274,20 @@ class CvePipeline:
                     cached.cache("solver-review.json")
             return existing
         solver_input = digest({"files": solver_task.files, "model": vars(self.config.model_for("solver")),
-                               "limits": {k: v for k, v in vars(self.config.pipeline).items() if k.startswith("solver_")}})
+                               "limits": {k: v for k, v in vars(self.config.pipeline).items() if k.startswith("solver_")},
+                               "solver_policy": "replay-feedback-v1"})
         solver = None
         try:
             previous = self.store.read_artifact("solver-result.json")
-            if previous.get("input_sha256") == solver_input:
+            previous_trials = previous.get("trials") or []
+            if (
+                previous.get("input_sha256") == solver_input
+                and (
+                    not previous_trials
+                    or not solver_review_mod.replay_retry_needed(previous_trials[-1])
+                    or previous.get("replay_feedback_complete")
+                )
+            ):
                 solver_review_mod.require_valid_solver(previous)
                 solver = previous
                 with telemetry.Stage("solver") as cached:
@@ -2279,37 +2296,129 @@ class CvePipeline:
             pass
         if solver is None:
             from .retries import retry_model
-            attempts = []
+            results: list[dict] = []
+            infrastructure: list[dict] = []
+            total_turns = max(1, int(self.config.pipeline.solver_max_turns))
 
-            def run_solver():
-                with telemetry.Stage("solver", expects_usage=True, model=self.config.model_for("solver").model,
-                                     reason="retry" if attempts else "solve") as meter:
-                    result = solver_review_mod.run_solver(self.adapter, solver_dir, self.config, cve_id=self.cve_id)
-                    meter.set_usage(result.get("usage"), source="harbor")
-                    for trial in result.get("trials") or []:
-                        with telemetry.Stage("solver", kind="solver_trial", expects_usage=True,
-                                             trial_dir=trial.get("trial_dir")) as trial_meter:
-                            trial_meter.set_usage(trial.get("usage"), source="harbor")
-                            trial_meter.record.update(reported_duration_sec=trial.get("duration_sec"),
-                                reported_started_at=trial.get("started_at"), reported_finished_at=trial.get("finished_at"),
-                                reward=trial.get("reward"), failure_type=trial.get("failure_type"),
-                                status="failed" if trial.get("exception") or trial.get("reward") is None else "completed")
-                attempts.append(result)
-                recorded = {**result, "input_sha256": solver_input, "infrastructure_attempts": attempts[:-1]}
-                self.store.write_artifact("solver-result.json", recorded)
-                solver_review_mod.require_valid_solver(recorded)
-                return recorded
+            def run_attempt(
+                *,
+                reason: str,
+                load_trajectory: Path | None = None,
+                extra_instructions: list[str] | None = None,
+                max_turns: int | None = None,
+                max_budget_usd: float | None = None,
+            ) -> dict:
+                def invoke() -> dict:
+                    with telemetry.Stage(
+                        "solver",
+                        expects_usage=True,
+                        model=self.config.model_for("solver").model,
+                        reason=reason,
+                    ) as meter:
+                        result = solver_review_mod.run_solver(
+                            self.adapter,
+                            solver_dir,
+                            self.config,
+                            cve_id=self.cve_id,
+                            max_turns=max_turns,
+                            max_budget_usd=(
+                                str(max_budget_usd)
+                                if max_budget_usd is not None
+                                else None
+                            ),
+                            load_trajectory=load_trajectory,
+                            extra_instructions=extra_instructions,
+                        )
+                        meter.set_usage(result.get("usage"), source="harbor")
+                        for trial in result.get("trials") or []:
+                            with telemetry.Stage(
+                                "solver",
+                                kind="solver_trial",
+                                expects_usage=True,
+                                trial_dir=trial.get("trial_dir"),
+                            ) as trial_meter:
+                                trial_meter.set_usage(trial.get("usage"), source="harbor")
+                                trial_meter.record.update(
+                                    reported_duration_sec=trial.get("duration_sec"),
+                                    reported_started_at=trial.get("started_at"),
+                                    reported_finished_at=trial.get("finished_at"),
+                                    reward=trial.get("reward"),
+                                    failure_type=trial.get("failure_type"),
+                                    status=(
+                                        "failed"
+                                        if trial.get("exception") or trial.get("reward") is None
+                                        else "completed"
+                                    ),
+                                )
+                    try:
+                        solver_review_mod.require_valid_solver(result)
+                    except TaskError:
+                        infrastructure.append(result)
+                        raise
+                    return result
+
+                return retry_model(
+                    invoke,
+                    settings=self.config.model_for("solver"),
+                    directory=self.config.pipeline.resource_dir,
+                )
+
+            def persist() -> dict:
+                combined = solver_review_mod.combine_solver_results(results)
+                combined["input_sha256"] = solver_input
+                combined["infrastructure_attempts"] = infrastructure
+                self.store.write_artifact("solver-result.json", combined)
+                solver_review_mod.require_valid_solver(combined)
+                return combined
 
             try:
-                solver = retry_model(run_solver, settings=self.config.model_for("solver"), directory=self.config.pipeline.resource_dir)
+                results.append(run_attempt(reason="solve"))
+                solver = persist()
+                while True:
+                    trials = solver.get("trials") or []
+                    last = trials[-1] if trials else None
+                    if not last or not solver_review_mod.replay_retry_needed(last):
+                        break
+                    used_turns = sum(
+                        solver_review_mod.trial_model_turns(trial) for trial in trials
+                    )
+                    remaining_turns = total_turns - used_turns
+                    if remaining_turns <= 0:
+                        break
+                    session = solver_review_mod.trial_session_file(last)
+                    feedback = solver_review_mod.replay_feedback(
+                        last, remaining_turns
+                    )
+                    result = run_attempt(
+                        reason="replay_feedback",
+                        load_trajectory=session,
+                        extra_instructions=[feedback],
+                        max_turns=remaining_turns,
+                    )
+                    result["replay_feedback"] = feedback
+                    results.append(result)
+                    solver = persist()
+                    if sum(
+                        solver_review_mod.trial_model_turns(trial)
+                        for trial in (result.get("trials") or [])
+                    ) <= 0:
+                        # A no-progress retry must not loop forever when the
+                        # replay harness fails before the agent uses a turn.
+                        break
             finally:
-                solver_cost = sum(float((trial.get("usage") or {}).get("cost_usd") or 0)
-                                  for result in attempts for trial in result.get("trials", []))
+                solver_cost = sum(
+                    float((trial.get("usage") or {}).get("cost_usd") or 0)
+                    for result in [*results, *infrastructure]
+                    for trial in (result.get("trials") or [])
+                )
                 if solver_cost:
                     try:
                         self._ledger().charge("usd", solver_cost)
                     except PipelineError as exc:
                         raise TaskError("budget_exhausted", str(exc)) from exc
+        if solver is not None:
+            solver["replay_feedback_complete"] = True
+            self.store.write_artifact("solver-result.json", solver)
         solver_review_mod.require_valid_solver(solver)
         presentation = (
             dict((self.synthesis.bundle.get("presentation") or {}))
@@ -2336,6 +2445,16 @@ class CvePipeline:
         return review
 
     def _require_review_verdict(self, review):
+        if solver_review_mod.fixed_submission_failed(review):
+            raise TaskError(
+                "validation_error",
+                "Solver found an unintended path that also succeeds on the fixed "
+                "build; repair the task before release.",
+                detail={
+                    "solver_review": review,
+                    "revision_scope": "unintended_solution",
+                },
+            )
         verdict = review["review"].get("verdict")
         score = int(review["review"].get("score") or 0)
         if verdict == "decline":
@@ -2943,8 +3062,8 @@ class CvePipeline:
         measured_unhealthy = any((r.get("health") or {}).get("ok") is False for r in records
                                 if r.get("experiment_id") in {"T01", "T02", "T03", "T04"})
         infra_records = any(r.get("error_category") in {"infra_error", "build_error"} for r in records)
-        missing_only = {"min_valid_trials", "paired_samples", "artifact_digest", "infra_error_rate", "fault_T12",
-                        "clean_rebuild_vulnerable", "clean_rebuild_fixed", *[f"candidate_{t}" for t in ("T05", "T06", "T07", "T10")]}
+        missing_only = {"T20-sampling", "T05-negatives", "infra_error_rate", "fault_T12",
+                        "clean_rebuild_vulnerable", "clean_rebuild_fixed"}
         if not records or (infra_records and not measured_unhealthy) or set(failed) <= missing_only:
             return TaskError("infra_error", "Complete or repeat the missing/invalid measurements: " + str(failed), detail=details)
         lines = [f"{key}: {value}" for key, value in sorted(failed.items())]
@@ -3107,13 +3226,47 @@ class CvePipeline:
         )
         report = self._author_failure_report(error)
         review = (error.detail or {}).get("solver_review")
+        scope = (error.detail or {}).get("revision_scope")
         if review:
             write_json(workspace.root / "inputs" / "solver-review.json", review)
             report += (
                 "\n\nThe full solver review is at inputs/solver-review.json. "
                 "Read it before changing the presentation."
             )
-            if (review.get("review") or {}).get("fidelity") in {"uncertain", "rejected"}:
+            if scope == "unintended_solution":
+                trial = next(
+                    (
+                        item for item in (review.get("solver") or {}).get("trials") or []
+                        if item.get("evidence_status") == "fixed_submission_failed"
+                    ),
+                    None,
+                )
+                if trial:
+                    source = solver_review_mod.solver_poc_path(trial)
+                    if source is not None:
+                        destination = workspace.root / "inputs" / "solver-poc.py"
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(source, destination)
+                        report += (
+                            "\n\nThe solver's submitted PoC is at "
+                            "inputs/solver-poc.py. Reproduce it with "
+                            "`harbor-author probe --submitted inputs/solver-poc.py`."
+                        )
+                    if trial.get("trial_dir"):
+                        evidence_path = (
+                            Path(str(trial["trial_dir"])) / "verifier" / "evidence.json"
+                        )
+                        if evidence_path.is_file():
+                            shutil.copy2(
+                                evidence_path,
+                                workspace.root / "inputs" / "solver-evidence.json",
+                            )
+                            report += (
+                                "\nThe verifier evidence is at "
+                                "inputs/solver-evidence.json."
+                            )
+                prompt = authoring.unintended_solution_prompt(report)
+            elif (review.get("review") or {}).get("fidelity") in {"uncertain", "rejected"}:
                 prompt = authoring.resume_prompt(report + "\nRepair the CVE mechanism/evidence mismatch; presentation hints alone cannot fix fidelity.")
             else:
                 prompt = authoring.solver_review_prompt(report)

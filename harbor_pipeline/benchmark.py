@@ -43,6 +43,8 @@ def measure_model_baseline(
     source_task_dir: Path | None = None,
     from_job: Path | None = None,
     job_name: str = "model-baseline",
+    load_trajectory: Path | None = None,
+    extra_instructions: list[str] | None = None,
 ) -> dict:
     """Run ``attempts`` independent agent trials against one released task."""
     task_dir = Path(task_dir).resolve()
@@ -77,6 +79,12 @@ def measure_model_baseline(
             agent_env=resolved_env or None,
             agent_setup_timeout_sec=max(1, int(setup_timeout_sec)),
             timeout_sec=timeout_sec,
+            agent_load_trajectory=load_trajectory,
+            extra=(
+                {"extra_instructions": list(extra_instructions)}
+                if extra_instructions
+                else None
+            ),
         )
         job_dir = outcome.job_dir
         job_name = outcome.job_name
@@ -116,6 +124,12 @@ def measure_model_baseline(
             "timeout_sec": timeout_sec,
             "setup_timeout_sec": setup_timeout_sec,
             "agent_env_vars": sorted(resolved_env),
+            "load_trajectory": str(load_trajectory) if load_trajectory else None,
+            "extra_instructions_sha256": (
+                hashlib.sha256("\n\n".join(extra_instructions).encode()).hexdigest()
+                if extra_instructions
+                else None
+            ),
         },
         "attempts": len(records),
         "successes": successes,

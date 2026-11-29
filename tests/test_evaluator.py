@@ -296,6 +296,42 @@ def test_source_build_accepts_framework_source_ref_label():
     assert statuses["V4-build-lock"] == "pass"
 
 
+def test_source_ref_takes_precedence_over_a_mislabelled_package_lock():
+    # A generic source build may tag the pinned commit with a nearby release
+    # version so Composer can resolve the root package. The lock then reports
+    # that version while the framework label records the actual commit. The
+    # build identity is the commit, not the fabricated package version.
+    from harbor_pipeline.evaluator import _dimension_v
+
+    expected = "f" * 40
+    fixed = "e" * 40
+    spec = {
+        "artifact_identity": [
+            {"kind": "source", "digest": f"unverified:{expected}", "name": "craftcms/cms"}
+        ],
+        "versions": {"vulnerable_ref": expected, "fixed_ref": fixed},
+        "product": {"name": "craftcms/cms"},
+    }
+    digest = "sha256:" + "a" * 64
+    image_set = {
+        "dependencies": {"craftcms/cms": "4.17.8"},
+        "variants": {
+            "vulnerable": {
+                "target_digest": digest,
+                "runtime_identity": {
+                    "verified": False,
+                    "source_ref": expected,
+                    "image": digest,
+                },
+            },
+        },
+    }
+
+    dimension = _dimension_v(spec, {"sources": []}, image_set, load_policy())
+    statuses = {item.id: item.status for item in dimension.items}
+    assert statuses["V4-build-lock"] == "pass"
+
+
 def test_source_ref_label_must_match_the_inspected_image():
     from harbor_pipeline.evaluator import _source_ref_identity
     image_set = {

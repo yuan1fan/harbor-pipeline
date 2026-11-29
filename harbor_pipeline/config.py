@@ -77,8 +77,13 @@ class Settings:
     # review it with the intended solution. A revise verdict resumes the author.
     solver_review: bool = True
     solver_attempts: int = 1
-    solver_max_turns: int = 40
-    solver_max_budget_usd: float = 3.0
+    # Total model-turn budget for one candidate, including replay-feedback
+    # resumes after a goal_failed solver attempt.
+    solver_max_turns: int = 120
+    # Per-attempt USD safety cap; replay feedback resumes receive the same cap
+    # and are bounded by the shared solver_max_turns budget. Keep this high
+    # enough that the 120-turn budget, not USD, is the binding limit.
+    solver_max_budget_usd: float = 20.0
     # The Harbor task's [agent] timeout, and the enclosing job timeout.
     solver_agent_timeout_sec: int = 1800
     solver_timeout_sec: int = 2700

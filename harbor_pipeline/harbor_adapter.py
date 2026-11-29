@@ -245,9 +245,12 @@ class HarborAdapter:
         agent_kwargs: dict | None = None,
         agent_env: dict[str, str] | None = None,
         agent_setup_timeout_sec: float | None = None,
+        agent_load_trajectory: Path | None = None,
     ) -> JobOutcome:
         if not task_paths:
             raise PipelineError("No tasks to run")
+        if agent_load_trajectory is not None and not Path(agent_load_trajectory).is_file():
+            raise PipelineError(f"Missing solver session trajectory: {agent_load_trajectory}")
         self.locate()
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         name = self._job_name(job_name)
@@ -263,6 +266,11 @@ class HarborAdapter:
                 **({"model_name": agent_model} if agent_model else {}),
                 **({"kwargs": dict(agent_kwargs)} if agent_kwargs else {}),
                 **({"env": _persisted_agent_env(agent_env)} if agent_env else {}),
+                **(
+                    {"load_trajectory": str(Path(agent_load_trajectory).resolve())}
+                    if agent_load_trajectory is not None
+                    else {}
+                ),
                 **(
                     {"override_setup_timeout_sec": float(agent_setup_timeout_sec)}
                     if agent_setup_timeout_sec is not None
